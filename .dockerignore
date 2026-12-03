@@ -1,0 +1,5 @@
+.venv/
+.bootstrap/
+__pycache__/
+*.pyc
+.git/

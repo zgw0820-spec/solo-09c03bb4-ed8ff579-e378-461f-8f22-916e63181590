@@ -1,0 +1,16 @@
+# BGP Graceful Shutdown 本地演练台
+# 启动：docker compose up --build
+# 打开：http://localhost:8000
+services:
+  bgp-drill:
+    build: .
+    container_name: bgp-gshut-drill
+    ports:
+      - "8000:8000"
+    # UDP 试包完全在容器内 127.0.0.1 闭环，无需映射 UDP 端口
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/state', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5

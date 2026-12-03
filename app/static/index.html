@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BGP Graceful Shutdown 演练台</title>
+<style>
+  :root {
+    --bg: #0f172a; --panel: #1e293b; --line: #334155; --txt: #e2e8f0;
+    --muted: #94a3b8; --ok: #16a34a; --warn: #d97706; --bad: #dc2626;
+    --info: #2563eb; --stale: #7c3aed;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.5 "PingFang SC", "Microsoft YaHei", sans-serif;
+         background: var(--bg); color: var(--txt); }
+  header { padding: 16px 24px; border-bottom: 1px solid var(--line);
+           display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; }
+  header h1 { margin: 0; font-size: 20px; }
+  .gen { color: var(--muted); font-size: 13px; }
+  main { padding: 20px 24px 60px; max-width: 1280px; margin: 0 auto; }
+  .grid { display: grid; gap: 16px; }
+  .grid-2 { grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); }
+  section.panel { background: var(--panel); border: 1px solid var(--line);
+                  border-radius: 10px; padding: 16px; }
+  section.panel > h2 { margin: 0 0 12px; font-size: 16px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 7px 8px; border-bottom: 1px solid var(--line); text-align: left; }
+  th { color: var(--muted); font-weight: 600; }
+  button { background: var(--info); color: #fff; border: 0; border-radius: 6px;
+           padding: 6px 12px; cursor: pointer; font-size: 13px; }
+  button.secondary { background: #475569; }
+  button.danger { background: var(--bad); }
+  button.warn { background: var(--warn); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  input[type=number] { width: 90px; background: #0f172a; color: var(--txt);
+                       border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px;
+           font-size: 12px; white-space: nowrap; }
+  .b-ok { background: rgba(22,163,74,.18); color: #4ade80; }
+  .b-bad { background: rgba(220,38,38,.18); color: #f87171; }
+  .b-warn { background: rgba(217,119,6,.18); color: #fbbf24; }
+  .b-info { background: rgba(37,99,235,.2); color: #93c5fd; }
+  .b-stale { background: rgba(124,58,237,.2); color: #c4b5fd; }
+  .b-muted { background: #334155; color: var(--muted); }
+  .banner { border-radius: 10px; padding: 14px 18px; font-size: 15px; font-weight: 600;
+            display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .banner.go { background: rgba(22,163,74,.15); border: 1px solid var(--ok); }
+  .banner.no { background: rgba(220,38,38,.12); border: 1px solid var(--bad); }
+  .rib-card { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; }
+  .rib-card .title { display: flex; justify-content: space-between; margin-bottom: 6px; }
+  .muted { color: var(--muted); }
+  .gshut-row { display: flex; align-items: center; justify-content: space-between;
+               padding: 10px 0; border-bottom: 1px solid var(--line); }
+  .gshut-row:last-child { border-bottom: 0; }
+  .state-on { color: #f87171; font-weight: 700; }
+  .state-off { color: #4ade80; font-weight: 700; }
+  .toolbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+  .records-wrap { max-height: 360px; overflow-y: auto; }
+  code { background: #0f172a; padding: 1px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>BGP Graceful Shutdown 演练台</h1>
+  <span class="gen">主用专线 primary 计划检修 · 备用专线 backup 全程保持接通</span>
+  <span class="gen" id="gen-box"></span>
+</header>
+<main class="grid">
+
+  <div id="banner"></div>
+
+  <section class="panel">
+    <h2>① 停线条件判定（各网段最新有效结果须经备用线实收）</h2>
+    <table id="readiness-table"><thead><tr>
+      <th>试包方向</th><th>目标网段</th><th>最新包代数</th><th>状态</th><th>判定原因</th>
+    </tr></thead><tbody></tbody></table>
+  </section>
+
+  <div class="grid grid-2">
+    <section class="panel">
+      <h2>② Graceful Shutdown 降权通告（两端可先后采纳）</h2>
+      <div id="gshut-box"></div>
+    </section>
+
+    <section class="panel">
+      <h2>③ 备用通告撤回 / 恢复（按网段，主用线保持接通）</h2>
+      <div id="backup-box"></div>
+    </section>
+  </div>
+
+  <section class="panel">
+    <h2>④ 真实 UDP 试包（按各端当时最优路由转发，回执可延迟）</h2>
+    <div class="toolbar">
+      <label>回执延迟(ms) <input type="number" id="delay-input" min="0" max="30000" value="0"></label>
+      <button id="probe-all">全部方向试包</button>
+      <button id="probe-all-delayed" class="warn">全部方向延迟试包(1500ms)</button>
+      <span class="muted">超时阈值 1000ms；延迟 &gt; 1000ms 的回执会先超时，若期间选路变化再标记为旧路由作废</span>
+    </div>
+    <table id="probe-table"><thead><tr>
+      <th>源端</th><th>对端业务网段</th><th>当前最优路由</th><th>操作</th>
+    </tr></thead><tbody></tbody></table>
+  </section>
+
+  <section class="panel">
+    <h2>⑤ 逐包回执明细（最新在上）</h2>
+    <div class="records-wrap">
+      <table id="records-table"><thead><tr>
+        <th>#</th><th>时间</th><th>方向</th><th>发出线路</th><th>包代数/当前代数</th>
+        <th>状态</th><th>RTT(ms)</th><th>设定延迟(ms)</th>
+      </tr></thead><tbody></tbody></table>
+    </div>
+  </section>
+
+</main>
+
+<script>
+const STATUS_TEXT = {
+  inflight: ["进行中", "b-info"],
+  received: ["实收", "b-ok"],
+  timeout:  ["超时", "b-bad"],
+  late:     ["超时后迟到", "b-warn"],
+  stale:    ["旧路由作废(迟到)", "b-stale"],
+  no_route: ["无有效路由", "b-bad"],
+};
+let state = null;
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") node.className = v;
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v);
+  }
+  for (const c of children) {
+    if (c == null) continue;
+    node.append(c.nodeType ? c : document.createTextNode(String(c)));
+  }
+  return node;
+}
+const badge = (text, cls) => el("span", { class: "badge " + cls }, text);
+
+async function api(path, body) {
+  const resp = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!resp.ok) {
+    const detail = (await resp.json().catch(() => ({}))).detail || resp.status;
+    alert("操作失败: " + detail);
+    return null;
+  }
+  await refresh();
+  return resp.json();
+}
+
+async function refresh() {
+  state = await (await fetch("/api/state")).json();
+  render();
+}
+
+function render() {
+  const eng = state.engine, probes = state.probes;
+  document.getElementById("gen-box").textContent =
+    "路由代数 generation = " + eng.generation + "（每次选路变化 +1，旧代数回执作废）";
+
+  renderBanner(probes.readiness);
+  renderReadiness(probes.readiness, eng.generation);
+  renderGshut(eng);
+  renderBackup(eng);
+  renderProbeTable(eng);
+  renderRecords(probes.records, eng.generation);
+}
+
+function renderBanner(rd) {
+  const box = document.getElementById("banner");
+  box.innerHTML = "";
+  box.append(el("div", { class: "banner " + (rd.can_shut ? "go" : "no") },
+    el("span", {}, rd.can_shut ? "✅ 可以停主用线检修" : "⛔ 暂不可停线"),
+    el("span", { class: "muted" }, rd.summary)));
+}
+
+function renderReadiness(rd, currentGen) {
+  const tb = document.querySelector("#readiness-table tbody");
+  tb.innerHTML = "";
+  for (const it of rd.items) {
+    const rec = it.record;
+    const genCell = rec ? rec.gen + " / " + currentGen : "—";
+    const stBadge = rec
+      ? badge(...STATUS_TEXT[rec.status] || [rec.status, "b-muted"])
+      : badge("未测", "b-muted");
+    tb.append(el("tr", {},
+      el("td", {}, "PE-" + it.router + " →"),
+      el("td", {}, it.label + " " , el("code", {}, it.prefix)),
+      el("td", {}, genCell),
+      el("td", {}, stBadge),
+      el("td", { class: it.ok ? "" : "muted" }, it.reason)));
+  }
+}
+
+function renderGshut(eng) {
+  const box = document.getElementById("gshut-box");
+  box.innerHTML = "";
+  for (const r of ["A", "B"]) {
+    const on = eng.gshut[r];
+    box.append(el("div", { class: "gshut-row" },
+      el("div", {},
+        el("strong", {}, eng.sites[r].name),
+        el("div", { class: "muted" },
+          on ? "GSHUT 已采纳：主用线路径 local_pref 20，出口流量切到备用线"
+             : "GSHUT 未采纳：主用线 local_pref 100，按基线走主用线")),
+      el("div", {},
+        el("span", { class: on ? "state-on" : "state-off" }, on ? "● 已降权" : "○ 正常"),
+        " ",
+        el("button", {
+          class: on ? "secondary" : "danger",
+          onclick: () => api("/api/gshut", { router: r, enabled: !on }),
+        }, on ? "解除 GSHUT" : "采纳 GSHUT 降权"))));
+  }
+}
+
+function renderBackup(eng) {
+  const box = document.getElementById("backup-box");
+  box.innerHTML = "";
+  for (const r of ["A", "B"]) {
+    for (const [prefix, info] of Object.entries(eng.rib[r])) {
+      const backup = info.entries.find(e => e.link === "backup");
+      const active = backup.active;
+      box.append(el("div", { class: "rib-card" },
+        el("div", { class: "title" },
+          el("strong", {}, "PE-" + r + " → " + prefix),
+          badge("当前最优: " + (info.best_link || "无"),
+                info.best_link === "backup" ? "b-ok" : info.best_link === "primary" ? "b-info" : "b-bad")),
+        el("div", { class: "muted" },
+          "备用表项 local_pref " + backup.local_pref + " / metric " + backup.metric +
+          "，状态：" + (active ? "有效" : "已撤回（不参与选路）")),
+        el("div", { style: "margin-top:6px" },
+          el("button", {
+            class: active ? "warn" : "secondary",
+            onclick: () => api("/api/backup-route", { router: r, prefix, active: !active }),
+          }, active ? "撤回备用通告" : "恢复备用通告"))));
+    }
+  }
+}
+
+function renderProbeTable(eng) {
+  const tb = document.querySelector("#probe-table tbody");
+  tb.innerHTML = "";
+  const dirs = [];
+  for (const r of ["A", "B"]) {
+    for (const prefix of Object.keys(eng.rib[r])) dirs.push([r, prefix]);
+  }
+  for (const [r, prefix] of dirs) {
+    const best = eng.rib[r][prefix].best_link;
+    const b = best === "backup" ? badge("backup 备用线", "b-ok")
+          : best === "primary" ? badge("primary 主用线", "b-info")
+          : badge("无有效路由", "b-bad");
+    const delay = () => Math.max(0, parseInt(document.getElementById("delay-input").value || "0", 10));
+    tb.append(el("tr", {},
+      el("td", {}, "PE-" + r),
+      el("td", {}, el("code", {}, prefix)),
+      el("td", {}, b),
+      el("td", {},
+        el("button", { onclick: () => api("/api/probe", { router: r, prefix, reply_delay_ms: delay() }) }, "发试包"))));
+  }
+}
+
+function renderRecords(records, currentGen) {
+  const tb = document.querySelector("#records-table tbody");
+  tb.innerHTML = "";
+  const rows = records.slice().reverse();
+  for (const rec of rows) {
+    const [txt, cls] = STATUS_TEXT[rec.status] || [rec.status, "b-muted"];
+    const staleGen = rec.gen !== currentGen;
+    tb.append(el("tr", {},
+      el("td", {}, rec.id.slice(0, 6)),
+      el("td", {}, new Date(rec.send_ts * 1000).toLocaleTimeString("zh-CN", { hour12: false })),
+      el("td", {}, "PE-" + rec.router + " → " + rec.prefix),
+      el("td", {}, rec.line ? badge(rec.line, rec.line === "backup" ? "b-ok" : "b-info") : "—"),
+      el("td", {}, el("span", { class: staleGen ? "state-on" : "" }, rec.gen + " / " + currentGen)),
+      el("td", {}, badge(txt, cls)),
+      el("td", {}, rec.rtt_ms ?? "—"),
+      el("td", {}, rec.delay_ms)));
+  }
+  if (!rows.length) tb.append(el("tr", {}, el("td", { colspan: 8, class: "muted" }, "暂无试包记录")));
+}
+
+document.getElementById("probe-all").addEventListener("click", async () => {
+  const d = Math.max(0, parseInt(document.getElementById("delay-input").value || "0", 10));
+  for (const r of ["A", "B"]) {
+    for (const prefix of Object.keys(state.engine.rib[r])) {
+      await api("/api/probe", { router: r, prefix, reply_delay_ms: d });
+    }
+  }
+});
+document.getElementById("probe-all-delayed").addEventListener("click", async () => {
+  for (const r of ["A", "B"]) {
+    for (const prefix of Object.keys(state.engine.rib[r])) {
+      await api("/api/probe", { router: r, prefix, reply_delay_ms: 1500 });
+    }
+  }
+});
+
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>
