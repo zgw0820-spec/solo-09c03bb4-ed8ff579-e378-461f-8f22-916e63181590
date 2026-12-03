@@ -63,7 +63,7 @@ def post_gshut(body: GshutBody):
         result = engine.set_gshut(body.router, body.enabled)
     except KeyError:
         raise HTTPException(404, "未知路由器")
-    return {"ok": True, **result, "generation": engine.route_generation}
+    return {"ok": True, **result, "route_generations": dict(engine.route_generation)}
 
 
 @app.post("/api/backup-route")
@@ -74,7 +74,7 @@ def post_backup_route(body: BackupBody):
         result = engine.set_backup_route(body.router, body.prefix, body.active)
     except KeyError:
         raise HTTPException(404, "未知路由表项")
-    return {"ok": True, **result, "generation": engine.route_generation}
+    return {"ok": True, **result, "route_generations": dict(engine.route_generation)}
 
 
 @app.post("/api/probe")

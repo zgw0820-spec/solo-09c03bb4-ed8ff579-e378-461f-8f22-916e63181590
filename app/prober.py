@@ -10,13 +10,23 @@
                                    │ 模拟回执延迟后回送应答包
                                    ▼
     源端 collector 端口 ◀──应答包──┘
-    （collector 线程核对 probe_id 与路由代数，逐包判定实收线路/超时/作废）
+    （collector 线程核对 probe_id 与该方向的选路代数，逐包判定实收线路/超时/作废）
 
 关键正确性规则：
-- 发出试包的瞬间向 BgpEngine 查询最优路由，包上记录当时的路由代数 generation；
-- 选路一旦变化 generation 自增，在途旧包回来时代数已落后，标记为 stale
-  （迟到的旧回包不能算通过），对应网段必须重测；
+- 发出试包的瞬间向 BgpEngine 查询最优路由，包上记录当时**该方向**的选路代数
+  generation；
+- 只有该方向实际换线（最优路由变化）时其代数才自增；别的方向换线不影响本
+  方向在途/已收的结果。回执返回时若包代数 ≠ 该方向当前代数，标记为 stale
+  （旧路由作废的迟到回执），不能算通过，该方向必须重测；
+- 同代数但回执晚于 1000ms 超时阈值到达，先判 timeout，回执到后改判 late，
+  同样不算通过；
 - 超过 timeout 未收到应答标记 timeout；无有效路由则根本不发包（no_route）。
+
+结果保存分两层：
+- `records`：逐包明细，内部最多保留 MAX_RECORDS 条，页面只展示最近 100 条；
+- `_latest`：按方向单独维护的最新结果，不随明细滚动而丢失。即使某方向的
+  最新试包已滚出明细表，停线判定仍按它的真实状态计算，也不会因为反复测试
+  其它方向而被挤成“未测”。
 """
 
 import json
@@ -30,6 +40,7 @@ from .engine import BgpEngine
 
 LOOPBACK = "127.0.0.1"
 MAX_RECORDS = 200
+DETAIL_PAGE_SIZE = 100
 # 超时记录在在途表中的保留时长（毫秒）：期间收到的迟到回执可被标记为 late/stale
 LATE_PURGE_MS = 60000
 
@@ -40,6 +51,8 @@ class Prober:
         self._lock = threading.RLock()
         self.records: List[dict] = []
         self._flight: Dict[str, dict] = {}
+        # 按方向（"router:prefix"）维护的最新结果，独立于 records 的滚动裁剪
+        self._latest: Dict[str, dict] = {}
         self._sockets = []
         self._timers = []
         self._closed = False
@@ -109,11 +122,13 @@ class Prober:
                 rec = self._flight.get(probe_id)
                 if rec is None:
                     return  # 已清理的超老记录，回执丢弃
-                current_gen = self.engine.route_generation
+                # 只与该方向自己的选路代数比对：其它方向换线不影响本回执
+                current_gen = self.engine.generation_of(rec["router"], rec["prefix"])
                 rec["recv_ts"] = time.time()
                 rec["rtt_ms"] = round((rec["recv_ts"] - rec["send_ts"]) * 1000, 1)
                 if rec["gen"] != current_gen:
-                    # 选路已变化：这是旧路由时代发出的迟到回执，不能算通过
+                    # 该方向选路已变化（哪怕又切了回来）：旧路由时代发出的
+                    # 迟到回执不能算通过
                     rec["status"] = "stale"
                 elif rec.get("timed_out"):
                     # 同代数但回执在超时之后才到：保留超时结论，标注迟到
@@ -190,7 +205,11 @@ class Prober:
         }
         if route is None:
             # 无有效路由：不发任何包，直接记录失败
-            rec = dict(base, line=None, gen=self.engine.route_generation, status="no_route")
+            rec = dict(
+                base, line=None,
+                gen=self.engine.generation_of(router, prefix),
+                status="no_route",
+            )
             with self._lock:
                 self._append(rec)
             return rec
@@ -220,29 +239,32 @@ class Prober:
         return dict(rec)
 
     def _append(self, rec: dict):
+        """同时写入滚动明细与按方向最新结果表。
+
+        两者独立保存：明细裁剪只影响 `records`，`_latest` 始终保留每个方向
+        最近一次试包（含在途/超时后等待迟到回执的记录），停线判定永远基于
+        真实最新状态，而不是明细里还能看到的记录。
+        """
         self.records.append(rec)
         if len(self.records) > MAX_RECORDS:
             self.records = self.records[-MAX_RECORDS:]
+        self._latest[f"{rec['router']}:{rec['prefix']}"] = rec
 
     # ---------------- 结果汇总 ----------------
 
     def latest_by_direction(self) -> dict:
         with self._lock:
-            latest = {}
-            for rec in self.records:
-                key = f"{rec['router']}:{rec['prefix']}"
-                latest[key] = rec  # records 按时间追加，后者覆盖即为最新
-            return latest
+            return dict(self._latest)
 
     def readiness(self) -> dict:
-        """逐网段判定：最新结果必须是当前路由代数下、经备用线实收，才允许停线。"""
-        current_gen = self.engine.route_generation
+        """逐方向判定：最新结果必须是该方向当前选路代数下、经备用线实收。"""
         latest = self.latest_by_direction()
         items = []
         all_ok = True
         for router, prefix in topo.all_directions():
             key = f"{router}:{prefix}"
             rec = latest.get(key)
+            current_gen = self.engine.generation_of(router, prefix)
             ok = bool(
                 rec
                 and rec["status"] == "received"
@@ -253,11 +275,11 @@ class Prober:
             if rec is None:
                 reason = "尚未试包"
             elif rec["gen"] != current_gen:
-                reason = "选路已变化，结果作废，须重测"
+                reason = "该方向选路已变化，旧结果作废，须重测"
             elif rec["status"] == "inflight":
                 reason = "试包进行中"
             elif rec["status"] == "timeout":
-                reason = "回执超时"
+                reason = "回执超时，须重测"
             elif rec["status"] == "late":
                 reason = "回执在超时后才到达，不算通过，须重测"
             elif rec["status"] == "stale":
@@ -275,12 +297,12 @@ class Prober:
                     "label": topo.PREFIX_LABEL[prefix],
                     "ok": ok,
                     "reason": reason,
+                    "generation": current_gen,
                     "record": rec,
                 }
             )
         return {
             "can_shut": all_ok,
-            "current_generation": current_gen,
             "items": items,
             "summary": "所有网段最新有效结果均经备用线实收，可停主用线检修"
             if all_ok
@@ -290,7 +312,8 @@ class Prober:
     def snapshot(self) -> dict:
         with self._lock:
             return {
-                "records": list(self.records[-100:]),
+                # 明细表始终只列全局最近 100 条；判定用的最新结果另存于 latest
+                "records": list(self.records[-DETAIL_PAGE_SIZE:]),
                 "latest": self.latest_by_direction(),
                 "readiness": self.readiness(),
                 "timeout_ms": topo.PROBE_TIMEOUT_MS,

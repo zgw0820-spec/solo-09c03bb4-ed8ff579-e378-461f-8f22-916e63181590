@@ -63,16 +63,15 @@
 <header>
   <h1>BGP Graceful Shutdown 演练台</h1>
   <span class="gen">主用专线 primary 计划检修 · 备用专线 backup 全程保持接通</span>
-  <span class="gen" id="gen-box"></span>
-</header>
+  <span class="gen" id="gen-box"></span></header>
 <main class="grid">
 
   <div id="banner"></div>
 
   <section class="panel">
-    <h2>① 停线条件判定（各网段最新有效结果须经备用线实收）</h2>
+    <h2>① 停线条件判定（各方向最新有效结果须经备用线实收）</h2>
     <table id="readiness-table"><thead><tr>
-      <th>试包方向</th><th>目标网段</th><th>最新包代数</th><th>状态</th><th>判定原因</th>
+      <th>试包方向</th><th>目标网段</th><th>包代数/本方向代数</th><th>状态</th><th>判定原因</th>
     </tr></thead><tbody></tbody></table>
   </section>
 
@@ -94,7 +93,7 @@
       <label>回执延迟(ms) <input type="number" id="delay-input" min="0" max="30000" value="0"></label>
       <button id="probe-all">全部方向试包</button>
       <button id="probe-all-delayed" class="warn">全部方向延迟试包(1500ms)</button>
-      <span class="muted">超时阈值 1000ms；延迟 &gt; 1000ms 的回执会先超时，若期间选路变化再标记为旧路由作废</span>
+      <span class="muted">超时阈值 1000ms；延迟 &gt; 1000ms 的回执会先超时，若该方向期间换线再标记为旧路由作废</span>
     </div>
     <table id="probe-table"><thead><tr>
       <th>源端</th><th>对端业务网段</th><th>当前最优路由</th><th>操作</th>
@@ -102,7 +101,7 @@
   </section>
 
   <section class="panel">
-    <h2>⑤ 逐包回执明细（最新在上）</h2>
+    <h2>⑤ 逐包回执明细（全局最近 100 条，最新在上；停线判定不受滚动影响）</h2>
     <div class="records-wrap">
       <table id="records-table"><thead><tr>
         <th>#</th><th>时间</th><th>方向</th><th>发出线路</th><th>包代数/当前代数</th>
@@ -162,14 +161,14 @@ async function refresh() {
 function render() {
   const eng = state.engine, probes = state.probes;
   document.getElementById("gen-box").textContent =
-    "路由代数 generation = " + eng.generation + "（每次选路变化 +1，旧代数回执作废）";
+    "选路代数按方向独立维护：仅该方向实际换线时 +1，其它方向换线不影响本方向已收/在途结果";
 
   renderBanner(probes.readiness);
-  renderReadiness(probes.readiness, eng.generation);
+  renderReadiness(probes.readiness);
   renderGshut(eng);
   renderBackup(eng);
   renderProbeTable(eng);
-  renderRecords(probes.records, eng.generation);
+  renderRecords(probes.records, eng.route_generations);
 }
 
 function renderBanner(rd) {
@@ -180,19 +179,20 @@ function renderBanner(rd) {
     el("span", { class: "muted" }, rd.summary)));
 }
 
-function renderReadiness(rd, currentGen) {
+function renderReadiness(rd) {
   const tb = document.querySelector("#readiness-table tbody");
   tb.innerHTML = "";
   for (const it of rd.items) {
     const rec = it.record;
-    const genCell = rec ? rec.gen + " / " + currentGen : "—";
+    const genCell = rec ? rec.gen + " / " + it.generation : "— / " + it.generation;
+    const staleGen = rec && rec.gen !== it.generation;
     const stBadge = rec
       ? badge(...STATUS_TEXT[rec.status] || [rec.status, "b-muted"])
       : badge("未测", "b-muted");
     tb.append(el("tr", {},
       el("td", {}, "PE-" + it.router + " →"),
       el("td", {}, it.label + " " , el("code", {}, it.prefix)),
-      el("td", {}, genCell),
+      el("td", {}, el("span", { class: staleGen ? "state-on" : "" }, genCell)),
       el("td", {}, stBadge),
       el("td", { class: it.ok ? "" : "muted" }, it.reason)));
   }
@@ -265,12 +265,13 @@ function renderProbeTable(eng) {
   }
 }
 
-function renderRecords(records, currentGen) {
+function renderRecords(records, genByDirection) {
   const tb = document.querySelector("#records-table tbody");
   tb.innerHTML = "";
   const rows = records.slice().reverse();
   for (const rec of rows) {
     const [txt, cls] = STATUS_TEXT[rec.status] || [rec.status, "b-muted"];
+    const currentGen = genByDirection[rec.router + ":" + rec.prefix];
     const staleGen = rec.gen !== currentGen;
     tb.append(el("tr", {},
       el("td", {}, rec.id.slice(0, 6)),
